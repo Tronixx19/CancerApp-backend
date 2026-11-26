@@ -1,37 +1,48 @@
-import os
-os.environ["TF_USE_LEGACY_KERAS"] = "1"
-
-from fastapi import FastAPI, UploadFile, File, Form
-from fastapi.middleware.cors import CORSMiddleware
-import tensorflow as tf
-import numpy as np
-from PIL import Image, ImageEnhance, ImageOps
 import io
 import json
-from typing import Optional
+import os
 from collections import Counter
+from typing import Optional
+
+os.environ["TF_USE_LEGACY_KERAS"] = "1"
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+import numpy as np
+from PIL import Image, ImageEnhance, ImageOps
+import tensorflow as tf
 
 app = FastAPI(title="API de Detección de Cáncer Oral")
 
+# Control estricto de CORS según Capítulo 2 (configurable vía variable de entorno ALLOWED_ORIGINS)
+ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://cancerapp.vercel.app,http://localhost:5173",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 model = None
-clases = []
+clases: list[str] = []
 UMBRAL_DECISION = 0.40  # Ajustable dentro de [0.35, 0.45] según calibración ROC
 
 
 @app.on_event("startup")
-async def load_model():
+async def load_model() -> None:
     global model, clases
     try:
         model = tf.keras.models.load_model("Oral_cancer_detection_v2.h5")
-        with open("clases.json", "r") as f:
+        with open("clases.json", "r", encoding="utf-8") as f:
             clases = json.load(f)
         print("✅ Modelo y clases cargados correctamente en memoria.")
     except Exception as e:
@@ -39,7 +50,7 @@ async def load_model():
 
 
 def generar_variantes_en_memoria(base_img: Image.Image, n_passes: int) -> list[np.ndarray]:
-    """Genera n_passes tensores 256x256 normalizados en RAM sin tocar disco."""
+    """Genera n_passes tensores 256x256 normalizados en [0, 1] en RAM sin persistir."""
     variantes: list[Image.Image] = [base_img.resize((256, 256))]
 
     if n_passes > 1:
@@ -53,12 +64,11 @@ def generar_variantes_en_memoria(base_img: Image.Image, n_passes: int) -> list[n
             ImageOps.mirror(ImageEnhance.Contrast(base_img).enhance(1.05)).resize((256, 256))
         )
 
-    # Si piden más de 5 pasadas, cicla sobre las variantes base
     tensores: list[np.ndarray] = []
     for i in range(n_passes):
         img_var = variantes[i % len(variantes)]
-        arr = np.array(img_var, dtype=np.float32) / 255.0
-        tensores.append(np.expand_dims(arr, axis=0))
+        base_array = np.asarray(img_var, dtype=np.float32) / 255.0
+        tensores.append(np.expand_dims(base_array, axis=0))
     return tensores
 
 
@@ -68,11 +78,14 @@ async def predict_image(
     lesion_duration: Optional[str] = Form(default=None),
     lesion_notes: Optional[str] = Form(default=None),
     num_passes: int = Form(default=5),
-):
-    try:
-        if model is None:
-            return {"error": "El modelo no está cargado en memoria."}
+) -> dict:
+    if model is None or not clases:
+        raise HTTPException(
+            status_code=503,
+            detail="El modelo no está cargado en memoria.",
+        )
 
+    try:
         n_passes = max(1, min(num_passes, 10))
         contents = await file.read()
         base_image = Image.open(io.BytesIO(contents)).convert("RGB")
@@ -89,14 +102,12 @@ async def predict_image(
             clase_predicha = clases[idx_clase]
 
             votos_clase.append(clase_predicha)
-            # Confianza asociada a la clase elegida en esta pasada
             conf_pasada = prob_positiva if idx_clase == 1 else (1.0 - prob_positiva)
             probabilidades_por_clase[clase_predicha].append(conf_pasada)
 
         conteo_votos = Counter(votos_clase)
         diagnostico_ganador, votos_ganador = conteo_votos.most_common(1)[0]
 
-        # Promedio de confianza en las pasadas donde salió el diagnóstico ganador
         confs_ganador = probabilidades_por_clase.get(diagnostico_ganador, [])
         confianza_promedio = float(np.mean(confs_ganador)) if confs_ganador else 0.0
 
@@ -109,5 +120,7 @@ async def predict_image(
             "lesion_notes": lesion_notes,
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"error": str(e)}
+        raise HTTPException(status_code=400, detail=f"Error al procesar la imagen: {e}")
